@@ -16,7 +16,8 @@ import { MAX_TITLE_LEN, MAX_DESCRIPTION_LEN } from "./sanitize.js";
 import { parseSortParams } from "./query-validation.js";
 import { marketCacheManager } from "./cache-manager.js";
 import { BET_PLACED_CHANNEL } from "./cache-manager.js";
-import { publish } from "./redis.js";
+import { closeRedisSubscriber, publish } from "./redis.js";
+import { FunctionsCache } from "./functionsCache.js";
 import { bondEscrowWorker } from "./bond-escrow-worker.js";
 import { renderMetrics } from "./metrics.js";
 import { securityHeaders } from "./middleware/securityHeaders.js";
@@ -227,7 +228,18 @@ function normalizeSubmissionId(value) {
 export function createApp() {
   marketCacheManager.start();
   const app = express();
-  let distinctFunctionsCache = null;
+  const functionsCache = new FunctionsCache();
+  functionsCache.start();
+
+  // Release Redis subscriptions when the HTTP server closes.
+  const listen = app.listen.bind(app);
+  app.listen = (...args) =>
+    listen(...args).on("close", () => {
+      functionsCache.stop();
+      marketCacheManager.stop();
+      closeRedisSubscriber();
+    });
+
   app.use(requestIdMiddleware); // X-Request-ID + AsyncLocalStorage (#1151)
   app.use(httpMetricsMiddleware); // request metrics + optional /metrics auth (#1152)
   app.use(securityHeaders);
@@ -328,20 +340,7 @@ export function createApp() {
   v1Router.get(
     "/functions",
     asyncHandler(async (req, res) => {
-      const now = Date.now();
-      const cacheIsFresh =
-        distinctFunctionsCache !== null && distinctFunctionsCache.expiresAt > now;
-
-      if (cacheIsFresh) {
-        res.setHeader("Cache-Control", "public, max-age=60");
-        return res.json(distinctFunctionsCache.value);
-      }
-
-      const result = await db.getDistinctFunctions();
-      distinctFunctionsCache = {
-        value: result,
-        expiresAt: now + 60_000,
-      };
+      const result = await functionsCache.get(() => db.getDistinctFunctions());
       res.setHeader("Cache-Control", "public, max-age=60");
       return res.json(result);
     })
@@ -920,7 +919,22 @@ export function createApp() {
       }
 
       await db.upsertContractMeta({ ...req.body, registered_by: registeredBy });
+      await functionsCache.invalidate();
       res.status(201).json({ ok: true });
+    })
+  );
+
+  // DELETE /api/v1/contracts/:id — remove contract ABI metadata
+  v1Router.delete(
+    "/contracts/:id",
+    requireAdminKey,
+    asyncHandler(async (req, res) => {
+      const deleted = await db.deleteContractMeta(req.params.id);
+      if (!deleted) {
+        return res.status(404).json({ error: "Not found" });
+      }
+      await functionsCache.invalidate();
+      res.json({ ok: true });
     })
   );
 
@@ -945,6 +959,7 @@ export function createApp() {
   app.post("/api/oracle/attestations", handleOracleAttestation);
   app.post("/api/oracle/attestation", handleOracleAttestation);
 
+  app.use("/api/v1", v1Router);
   return app;
 }
 

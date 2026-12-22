@@ -124,6 +124,11 @@ export function getRedisSubscriber() {
   return _subscriber;
 }
 
+/** Close the subscriber connection so it no longer keeps the event loop alive. */
+export function closeRedisSubscriber() {
+  _subscriber?.disconnect?.();
+}
+
 /**
  * Reset both singleton instances.
  * Used by tests to get a fresh stub between test cases so stale cached
